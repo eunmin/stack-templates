@@ -33,6 +33,9 @@ dependencies:
 - servant-websockets
 - warp
 - wai
+- wai-extra
+- async
+- unix
 - http-types
 - mtl
 - postgresql-migration
@@ -63,6 +66,7 @@ default-extensions:
 - InstanceSigs
 - KindSignatures
 - LambdaCase
+- NumericUnderscores
 - OverloadedStrings
 - RecordWildCards
 - ScopedTypeVariables
@@ -96,7 +100,7 @@ executables:
     ghc-options:
     - -threaded
     - -rtsopts
-    - -with-rtsopts=-N
+    - '"-with-rtsopts=-N2 -A1m -I0 -kc8k"'
     dependencies:
     - {{name}}
 
@@ -203,6 +207,15 @@ stack exec {{name}}-exe
 
 Swagger UI: http://localhost:8080/swagger-ui
 
+## Runtime Options
+
+The executable defaults to `-N2 -A1m -I0 -kc8k`, tuned for a small server with many idle
+WebSocket connections. Override per run, e.g. on a larger machine:
+
+```bash
+stack exec {{name}}-exe -- +RTS -N8 -A4m
+```
+
 ## Test
 
 ```bash
@@ -246,37 +259,45 @@ module {{name-as-module}}.ServerApp (main, mkApp, AppState (..)) where
 
 import Relude hiding (Reader, runReader)
 
-import Control.Exception (catch)
+import Control.Exception (bracket, catch)
 import Effectful (Eff, IOE, runEff)
 import Effectful.Error.Dynamic (Error, runErrorNoCallStack)
+import Effectful.Katip (KatipE)
 import Effectful.Reader.Dynamic (Reader, runReader)
 import qualified Network.Wai.Handler.Warp as Warp
 import Network.Wai (Application)
+import Network.Wai.Middleware.RequestSizeLimit
+  ( defaultRequestSizeLimitSettings
+  , requestSizeLimitMiddleware
+  , setMaxLengthForRequest
+  )
 import Servant
-  ( Handler (Handler)
-  , ServerError
+  ( ServerError
   , hoistServer
   , hoistServerWithContext
   , serveWithContext
   , type (:<|>) ((:<|>))
   )
+import qualified Servant
 import Servant.Swagger.UI (swaggerSchemaUIServer)
-import System.IO (hPutStrLn)
+import System.Posix.Signals (Handler (CatchOnce), installHandler, sigINT, sigTERM)
 
 import {{name-as-module}}.Identity.Command.Domain.AuthTokenService (AuthTokenSvc)
 import {{name-as-module}}.Identity.Command.Domain.PasswordService (PasswordSvc)
 import {{name-as-module}}.Identity.Command.Domain.UserRepository (UserRepo)
+import {{name-as-module}}.Identity.Infra.Gateway.BcryptPasswordGateway (PasswordLimiter, newPasswordLimiter)
 import {{name-as-module}}.Identity.Infra.Gateway.JwtAuthTokenGateway (JwtConfig (..))
 import {{name-as-module}}.Identity.Infra.Interpreter.AuthTokenSvcInterpreter as AuthTokenSvcInterpreter
 import {{name-as-module}}.Identity.Infra.Interpreter.PasswordSvcInterpreter as PasswordSvcInterpreter
 import {{name-as-module}}.Identity.Infra.Interpreter.UserRepoInterpreter as UserRepoInterpreter
-import {{name-as-module}}.Infra.Persistence.Database (DbConfig (..), DbState, DbUnavailable (..), initDbState, migrate)
+import {{name-as-module}}.Infra.Persistence.Database (DbConfig (..), DbState, DbUnavailable (..), closeDbState, initDbState, migrate)
 import {{name-as-module}}.Infra.Env (jwtSecretKey, optionalEnv, positive, requiredEnv, text)
 import {{name-as-module}}.Infra.Web.Auth (AuthContext, mkAuthContext)
 import {{name-as-module}}.Infra.Web.ErrorResponse (serviceUnavailable)
 import {{name-as-module}}.Infra.Web.Root (rootServerT, wsServerT)
 import {{name-as-module}}.Infra.Web.Router (API, WsAPI)
 import {{name-as-module}}.Infra.Web.Swagger (FullAPI, swaggerDoc)
+import {{name-as-module}}.Util.Log (LogEnv, logError, logInfo, runLogger, withLogEnv)
 
 type App =
   Eff
@@ -286,29 +307,33 @@ type App =
      , Reader JwtConfig
      , Reader DbState
      , Error ServerError
+     , KatipE
      , IOE
      ]
 
 data AppState = AppState
   { dbState :: DbState
   , jwtConfig :: JwtConfig
+  , passwordLimiter :: PasswordLimiter
+  , logEnv :: LogEnv
   }
 
 runner :: AppState -> App a -> IO (Either ServerError a)
 runner appState =
   runEff
+    . runLogger appState.logEnv
     . runErrorNoCallStack
     . runReader appState.dbState
     . runReader appState.jwtConfig
     . UserRepoInterpreter.run
     . AuthTokenSvcInterpreter.run
-    . PasswordSvcInterpreter.run
+    . PasswordSvcInterpreter.run appState.passwordLimiter
 
-handlerRunner :: AppState -> App a -> Handler a
-handlerRunner appState app = Handler $ ExceptT $ runner appState app `catch` dbUnavailable
+handlerRunner :: AppState -> App a -> Servant.Handler a
+handlerRunner appState app = Servant.Handler $ ExceptT $ runner appState app `catch` dbUnavailable
   where
     dbUnavailable (DbUnavailable reason) = do
-      hPutStrLn stderr $ "Database unavailable: " <> toString reason
+      runEff $ runLogger appState.logEnv $ logError $ "Database unavailable: " <> reason
       pure $ Left $ serviceUnavailable "Error" "Service temporarily unavailable" "ServiceUnavailable"
 
 configFromEnv :: IO (DbConfig, JwtConfig, Int)
@@ -340,10 +365,15 @@ configFromEnv = do
         }
   pure (dbConfig, jwtCfg, port)
 
+maxRequestBodyBytes :: Word64
+maxRequestBodyBytes = 1024 * 1024
+
 mkApp :: AppState -> Application
 mkApp appState =
   let context = mkAuthContext appState.jwtConfig.secretKey
-  in serveWithContext
+      limitBody = requestSizeLimitMiddleware $
+        setMaxLengthForRequest (const $ pure $ Just maxRequestBodyBytes) defaultRequestSizeLimitSettings
+  in limitBody $ serveWithContext
        (Proxy :: Proxy FullAPI)
        context
        (swaggerSchemaUIServer swaggerDoc
@@ -357,14 +387,35 @@ mkApp appState =
                (handlerRunner appState)
                wsServerT)
 
+-- | On SIGTERM or SIGINT, stops accepting and gives open connections 10 seconds
+-- to finish. WebSocket connections still open after that are cut.
+serverSettings :: LogEnv -> Int -> Warp.Settings
+serverSettings logEnv port =
+  Warp.defaultSettings
+    & Warp.setPort port
+    & Warp.setGracefulShutdownTimeout (Just 10)
+    & Warp.setInstallShutdownHandler onShutdownSignal
+    & Warp.setOnException logUnhandled
+  where
+    onShutdownSignal closeSocket =
+      forM_ [sigTERM, sigINT] $ \signal ->
+        installHandler signal (CatchOnce closeSocket) Nothing
+    logUnhandled _ e =
+      when (Warp.defaultShouldDisplayException e) $
+        runEff $ runLogger logEnv $ logError $ "Unhandled exception: " <> show e
+
 main :: IO ()
 main = do
   (dbConfig, jwtCfg, port) <- configFromEnv
-  dbSt <- initDbState dbConfig
-  migrate dbSt
-  let appState = AppState dbSt jwtCfg
-  putStrLn $ "Starting server on port " <> show port
-  Warp.run port (mkApp appState)
+  withLogEnv $ \logEnv ->
+    bracket (initDbState dbConfig) closeDbState $ \dbSt -> do
+      let logLine = runEff . runLogger logEnv . logInfo
+      migrate dbSt
+      logLine "Migration completed"
+      limiter <- newPasswordLimiter
+      logLine $ "Starting server on port " <> show port
+      Warp.runSettings (serverSettings logEnv port) $ mkApp $ AppState dbSt jwtCfg limiter logEnv
+      logLine "Server stopped"
 
 {-# START_FILE src/{{name-as-module}}/Echo/Infra/Web/Handler/Echo.hs #-}
 module {{name-as-module}}.Echo.Infra.Web.Handler.Echo
@@ -387,10 +438,9 @@ type Route = "echo" :> WebSocketPending
 handler :: (Eff.IOE Eff.:> es) => WS.PendingConnection -> Eff es ()
 handler pending =
   Eff.liftIO $ withLimitedConnection pending $ \conn ->
-    WS.withPingThread conn 30 (pure ()) $
-      forever $ do
-        msg <- WS.receiveData conn :: IO Text
-        WS.sendTextData conn msg
+    forever $ do
+      msg <- WS.receiveData conn :: IO Text
+      WS.sendTextData conn msg
 
 {-# START_FILE src/{{name-as-module}}/Identity/Command/Domain/User.hs #-}
 module {{name-as-module}}.Identity.Command.Domain.User
@@ -445,11 +495,14 @@ data UserError
   | PasswordMismatch
   deriving stock (Eq, Show)
 
+-- | Normalizes case and surrounding spaces so that one address maps to one user.
 mkEmail :: Text -> Either UserError Email
-mkEmail t
+mkEmail raw
   | T.null t = Left (InvalidEmail "Email cannot be empty")
   | not ("@" `T.isInfixOf` t) = Left (InvalidEmail "Invalid email format")
   | otherwise = Right (Email t)
+  where
+    t = T.toLower $ T.strip raw
 
 createUser :: UserId -> Email -> HashedPassword -> Text -> UTCTime -> User
 createUser uid email hashedPw name now = User
@@ -483,7 +536,9 @@ import {{name-as-module}}.Identity.Command.Domain.User (Email, User, UserError, 
 data UserRepo :: Effect where
   FindById :: UserId -> UserRepo m (Maybe User)
   FindByEmail :: Email -> UserRepo m (Maybe User)
-  Save :: User -> UserRepo m (Either UserError ())
+  Create :: User -> UserRepo m (Either UserError ())
+  -- | Returns the updated user, or Nothing when the user does not exist.
+  UpdateName :: UserId -> Text -> UserRepo m (Maybe User)
 
 makeEffect ''UserRepo
 
@@ -560,7 +615,7 @@ import {{name-as-module}}.Identity.Command.Domain.User
   , UserId (..)
   , createUser
   )
-import {{name-as-module}}.Identity.Command.Domain.UserRepository (UserRepo, findByEmail, save)
+import {{name-as-module}}.Identity.Command.Domain.UserRepository (UserRepo, create, findByEmail)
 
 execute ::
   (UserRepo :> es, AuthTokenSvc :> es, PasswordSvc :> es, IOE :> es) =>
@@ -583,7 +638,7 @@ execute email name rawPassword = runErrorNoCallStack $ do
   let user = createUser uid email hashedPw (T.strip name) now
   -- Generate the token first so that a failure does not leave a saved user behind.
   token <- generateToken uid >>= either (throwError . IdentityAuthTokenError) pure
-  save user >>= either (throwError . IdentityUserError) pure
+  create user >>= either (throwError . IdentityUserError) pure
   pure token
 
 {-# START_FILE src/{{name-as-module}}/Identity/Command/UseCase/Login.hs #-}
@@ -599,7 +654,7 @@ import Effectful.Error.Dynamic (runErrorNoCallStack, throwError)
 import {{name-as-module}}.Identity.Command.Domain.AuthToken (AuthToken)
 import {{name-as-module}}.Identity.Command.Domain.AuthTokenService (AuthTokenSvc, generateToken)
 import {{name-as-module}}.Identity.Command.Domain.IdentityError (IdentityError (..))
-import {{name-as-module}}.Identity.Command.Domain.PasswordService (PasswordSvc, verifyPassword)
+import {{name-as-module}}.Identity.Command.Domain.PasswordService (PasswordSvc, hashPassword, verifyPassword)
 import {{name-as-module}}.Identity.Command.Domain.User (Email, User (..), UserError (..))
 import {{name-as-module}}.Identity.Command.Domain.UserRepository (UserRepo, findByEmail)
 
@@ -607,7 +662,13 @@ execute ::
   (UserRepo :> es, AuthTokenSvc :> es, PasswordSvc :> es) =>
   Email -> Text -> Eff es (Either IdentityError AuthToken)
 execute email rawPassword = runErrorNoCallStack $ do
-  user <- findByEmail email >>= maybe (throwError $ IdentityUserError $ UserNotFoundByEmail email) pure
+  user <- findByEmail email >>= \case
+    Just user -> pure user
+    Nothing -> do
+      -- Spend the same time as a password check, so that the response time
+      -- does not reveal whether the email is registered.
+      _ <- hashPassword rawPassword
+      throwError $ IdentityUserError $ UserNotFoundByEmail email
   valid <- verifyPassword rawPassword user.hashedPassword
   unless valid $ throwError $ IdentityUserError PasswordMismatch
   generateToken user.id >>= either (throwError . IdentityAuthTokenError) pure
@@ -623,21 +684,17 @@ import qualified Data.Text as T
 import Effectful (Eff, (:>))
 import Effectful.Error.Dynamic (runErrorNoCallStack, throwError)
 
-import {{name-as-module}}.Identity.Command.Domain.User (User (..), UserError (..), UserId)
-import {{name-as-module}}.Identity.Command.Domain.UserRepository (UserRepo, findById, save)
+import {{name-as-module}}.Identity.Command.Domain.User (User, UserError (..), UserId)
+import {{name-as-module}}.Identity.Command.Domain.UserRepository (UserRepo, updateName)
 
 execute ::
   (UserRepo :> es) =>
   UserId -> Text -> Eff es (Either UserError User)
 execute userId newName = runErrorNoCallStack $ do
-  user <- findById userId >>= maybe (throwError $ UserNotFound userId) pure
-
   when (T.null $ T.strip newName) $
     throwError $ InvalidPassword "Name is required"
 
-  let updatedUser = user { name = T.strip newName }
-  save updatedUser >>= either throwError pure
-  pure updatedUser
+  updateName userId (T.strip newName) >>= maybe (throwError $ UserNotFound userId) pure
 
 {-# START_FILE src/{{name-as-module}}/Identity/Query/GetMe.hs #-}
 module {{name-as-module}}.Identity.Query.GetMe
@@ -721,29 +778,51 @@ generate (UserId uuid) = do
 
 {-# START_FILE src/{{name-as-module}}/Identity/Infra/Gateway/BcryptPasswordGateway.hs #-}
 module {{name-as-module}}.Identity.Infra.Gateway.BcryptPasswordGateway
-  ( hash
+  ( PasswordLimiter
+  , newPasswordLimiter
+  , hash
   , verify
   ) where
 
 import Relude
 
+import Control.Concurrent (QSem, getNumCapabilities, newQSem, signalQSem, waitQSem)
+import Control.Exception (bracket_, evaluate)
 import qualified Crypto.BCrypt as BCrypt
 import Effectful (Eff, IOE, (:>))
 
 import {{name-as-module}}.Identity.Command.Domain.User (HashedPassword (..))
 
-hash :: (IOE :> es) => Text -> Eff es HashedPassword
-hash rawPassword = do
-  result <- liftIO $ BCrypt.hashPasswordUsingPolicy
-    BCrypt.slowerBcryptHashingPolicy
-    (encodeUtf8 rawPassword)
+-- | Bounds concurrent bcrypt work. Each call runs on its own OS thread, so
+-- without a bound a burst of logins takes the CPU away from everything else.
+newtype PasswordLimiter = PasswordLimiter QSem
+
+-- | Leaves one capability free for other requests.
+newPasswordLimiter :: IO PasswordLimiter
+newPasswordLimiter = do
+  caps <- getNumCapabilities
+  PasswordLimiter <$> newQSem (max 1 (caps - 1))
+
+limited :: PasswordLimiter -> IO a -> IO a
+limited (PasswordLimiter sem) = bracket_ (waitQSem sem) (signalQSem sem)
+
+-- | Each increment doubles the time per hash. Existing hashes keep their own cost.
+hashingPolicy :: BCrypt.HashingPolicy
+hashingPolicy = BCrypt.slowerBcryptHashingPolicy { BCrypt.preferredHashCost = 12 }
+
+hash :: (IOE :> es) => PasswordLimiter -> Text -> Eff es HashedPassword
+hash limiter rawPassword = do
+  result <- liftIO $ limited limiter $
+    BCrypt.hashPasswordUsingPolicy hashingPolicy (encodeUtf8 rawPassword)
   case result of
     Nothing -> error "Failed to hash password"
     Just hashed -> pure $ HashedPassword $ decodeUtf8 hashed
 
-verify :: Text -> HashedPassword -> Bool
-verify rawPassword (HashedPassword hashed) =
-  BCrypt.validatePassword (encodeUtf8 hashed) (encodeUtf8 rawPassword)
+verify :: (IOE :> es) => PasswordLimiter -> Text -> HashedPassword -> Eff es Bool
+verify limiter rawPassword (HashedPassword hashed) =
+  -- 'evaluate' keeps the lazy bcrypt computation inside the limit.
+  liftIO $ limited limiter $ evaluate $
+    BCrypt.validatePassword (encodeUtf8 hashed) (encodeUtf8 rawPassword)
 
 {-# START_FILE src/{{name-as-module}}/Identity/Infra/Interpreter/UserRepoInterpreter.hs #-}
 module {{name-as-module}}.Identity.Infra.Interpreter.UserRepoInterpreter
@@ -764,7 +843,8 @@ run :: (Reader DbState :> es, IOE :> es) => Eff (UserRepo : es) a -> Eff es a
 run = interpret $ \_ -> \case
   FindById uid -> PgUserRepo.findById uid
   FindByEmail email -> PgUserRepo.findByEmail email
-  Save user -> PgUserRepo.save user
+  Create user -> PgUserRepo.create user
+  UpdateName uid name -> PgUserRepo.updateName uid name
 
 {-# START_FILE src/{{name-as-module}}/Identity/Infra/Interpreter/AuthTokenSvcInterpreter.hs #-}
 module {{name-as-module}}.Identity.Infra.Interpreter.AuthTokenSvcInterpreter
@@ -798,16 +878,17 @@ import Effectful.Dispatch.Dynamic (interpret)
 import {{name-as-module}}.Identity.Command.Domain.PasswordService (PasswordSvc (..))
 import qualified {{name-as-module}}.Identity.Infra.Gateway.BcryptPasswordGateway as BcryptGateway
 
-run :: (IOE :> es) => Eff (PasswordSvc : es) a -> Eff es a
-run = interpret $ \_ -> \case
-  HashPassword rawPassword -> BcryptGateway.hash rawPassword
-  VerifyPassword rawPassword hashed -> pure $ BcryptGateway.verify rawPassword hashed
+run :: (IOE :> es) => BcryptGateway.PasswordLimiter -> Eff (PasswordSvc : es) a -> Eff es a
+run limiter = interpret $ \_ -> \case
+  HashPassword rawPassword -> BcryptGateway.hash limiter rawPassword
+  VerifyPassword rawPassword hashed -> BcryptGateway.verify limiter rawPassword hashed
 
 {-# START_FILE src/{{name-as-module}}/Identity/Infra/Persistence/PgUserRepo.hs #-}
 module {{name-as-module}}.Identity.Infra.Persistence.PgUserRepo
   ( findById
   , findByEmail
-  , save
+  , create
+  , updateName
   ) where
 
 import Relude hiding (Reader)
@@ -847,23 +928,32 @@ findByEmail email =
       [email]
     pure $ headMay rows
 
-save :: (Reader DbState :> es, IOE :> es) => User -> Eff es (Either UserError ())
-save user = withSavepointInTx (Right () <$ upsert) `catch` \(e :: SqlError) ->
+create :: (Reader DbState :> es, IOE :> es) => User -> Eff es (Either UserError ())
+create user = withSavepointInTx (Right () <$ insert) `catch` \(e :: SqlError) ->
   case constraintViolation e of
     Just (UniqueViolation "users_email_key") -> pure $ Left $ EmailAlreadyExists user.email
     _ -> throwIO e
   where
-    upsert = withConnection $ \conn ->
+    insert = withConnection $ \conn ->
       liftIO $ execute conn
         [sql|
           INSERT INTO users (id, email, hashed_password, name, created_at)
           VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT (id) DO UPDATE SET
-            email = EXCLUDED.email,
-            hashed_password = EXCLUDED.hashed_password,
-            name = EXCLUDED.name
         |]
         user
+
+updateName :: (Reader DbState :> es, IOE :> es) => UserId -> Text -> Eff es (Maybe User)
+updateName uid name =
+  withConnection $ \conn -> do
+    rows <- liftIO $ query conn
+      [sql|
+        UPDATE users
+        SET name = ?
+        WHERE id = ?
+        RETURNING id, email, hashed_password, name, created_at
+      |]
+      (name, uid)
+    pure $ headMay rows
 
 {-# START_FILE src/{{name-as-module}}/Identity/Infra/Web/Handler/Register.hs #-}
 module {{name-as-module}}.Identity.Infra.Web.Handler.Register
@@ -1177,6 +1267,7 @@ module {{name-as-module}}.Infra.Persistence.Database
   , DbState (..)
   , DbUnavailable (..)
   , initDbState
+  , closeDbState
   , withConnection
   , withTx
   , withSavepointInTx
@@ -1186,7 +1277,17 @@ module {{name-as-module}}.Infra.Persistence.Database
 import Relude hiding (Reader, ask, local)
 
 import Control.Exception (Handler (..), IOException, catches, throwIO)
-import Data.Pool (LocalPool, Pool, defaultPoolConfig, newPool, destroyResource, putResource, takeResource)
+import Data.Pool
+  ( LocalPool
+  , Pool
+  , defaultPoolConfig
+  , destroyAllResources
+  , destroyResource
+  , newPool
+  , putResource
+  , setNumStripes
+  , takeResource
+  )
 import Database.PostgreSQL.Simple.Migration
   ( MigrationCommand (..)
   , MigrationResult (..)
@@ -1241,7 +1342,9 @@ data DbState = DbState
 
 initDbState :: DbConfig -> IO DbState
 initDbState config = do
-  p <- newPool $ defaultPoolConfig openConn close config.idleTimeoutSec config.poolMaxSize
+  -- One stripe: with more, a request can wait while other stripes have idle
+  -- connections, and the pool cannot be smaller than the number of cores.
+  p <- newPool $ setNumStripes (Just 1) $ defaultPoolConfig openConn close config.idleTimeoutSec config.poolMaxSize
   pure $ DbState p Nothing defaultTxMode (round $ config.acquireTimeoutSec * 1000000)
   where
     openConn = connect $ ConnectInfo
@@ -1253,6 +1356,9 @@ initDbState config = do
       }
     defaultTxMode = TransactionMode ReadCommitted ReadWrite
 
+closeDbState :: DbState -> IO ()
+closeDbState st = destroyAllResources st.pool
+
 migrate :: DbState -> IO ()
 migrate st = do
   (conn, localPool) <- acquire st
@@ -1261,7 +1367,7 @@ migrate st = do
   putResource localPool conn
   case result of
     MigrationError err -> error $ "Migration failed: " <> show err
-    _ -> putStrLn "Migration completed successfully"
+    _ -> pass
 
 -- | The timeout also covers waiters that resource-pool leaves blocked when
 -- another thread fails to open a connection.
@@ -1387,7 +1493,7 @@ authHandler secret = mkAuthHandler $ \req -> do
 extractBearerToken :: Request -> Maybe Text
 extractBearerToken req = do
   authHeader <- lookup "Authorization" (requestHeaders req)
-  let headerText = TE.decodeUtf8 authHeader
+  headerText <- rightToMaybe $ TE.decodeUtf8' authHeader
   T.stripPrefix "Bearer " headerText
 
 parseJwt :: Text -> Text -> IO (Either JWTError Text)
@@ -1595,23 +1701,35 @@ module {{name-as-module}}.Infra.Web.WebSocket
 
 import Relude
 
-import Control.Exception (handle)
+import Control.Concurrent (myThreadId, threadDelay, throwTo)
+import Control.Concurrent.Async (withAsync)
+import Control.Exception (Handler (..), catches)
 import qualified Network.WebSockets as WS
-import qualified Network.WebSockets.Connection as WS (PendingConnection (..))
+import qualified Network.WebSockets.Connection as WS (Connection (..), PendingConnection (..))
+
+data PongTimeout = PongTimeout
+  deriving stock (Show)
+  deriving anyclass (Exception)
 
 maxMessageBytes :: Int64
 maxMessageBytes = 64 * 1024
 
 -- | Accepts a connection and runs the action until either side closes it.
--- A message larger than 'maxMessageBytes' closes the connection.
+-- A message larger than 'maxMessageBytes' closes the connection, and so does a
+-- client that stops answering pings (sent every 15s) for 30s.
 --
 -- servant-websockets always uses the default options, which have no size limit,
 -- so use 'WebSocketPending' with this function instead of 'WebSocket'.
 withLimitedConnection :: WS.PendingConnection -> (WS.Connection -> IO ()) -> IO ()
 withLimitedConnection pending action =
-  handle (\(_ :: WS.ConnectionException) -> pure ()) $
-    WS.acceptRequest limited >>= action
+  run `catches`
+    [ Handler $ \(_ :: WS.ConnectionException) -> pass
+    , Handler $ \(_ :: PongTimeout) -> pass
+    ]
   where
+    run = do
+      conn <- WS.acceptRequest limited
+      withHeartbeat conn $ action conn
     limited = pending
       { WS.pendingOptions = (WS.pendingOptions pending)
           { WS.connectionFramePayloadSizeLimit = WS.SizeLimit maxMessageBytes
@@ -1619,63 +1737,85 @@ withLimitedConnection pending action =
           }
       }
 
+-- | Pings every 15 seconds and interrupts the action once two pings in a row go
+-- unanswered. Same purpose as the library's 'withPingPong', but with one extra
+-- thread per connection instead of three, which saves memory on idle connections.
+withHeartbeat :: WS.Connection -> IO () -> IO ()
+withHeartbeat conn action = do
+  owner <- myThreadId
+  let loop :: Int -> IO ()
+      loop missed = do
+        WS.sendPing conn ("" :: ByteString)
+        threadDelay 15_000_000
+        answered <- isJust <$> tryTakeMVar (WS.connectionHeartbeat conn)
+        if answered
+          then loop 0
+          else if missed >= 1 then throwTo owner PongTimeout else loop (missed + 1)
+  withAsync (loop 0 `catches` [Handler $ \(_ :: WS.ConnectionException) -> pass]) $ const action
+
 {-# START_FILE src/{{name-as-module}}/Util/Log.hs #-}
 module {{name-as-module}}.Util.Log
-  ( log
+  ( LogEnv
+  , withLogEnv
+  , runLogger
+  , log
   , logError
   , logWarn
   , logInfo
   , logDebug
-  , runLogger
   ) where
 
 import Relude
 
+import Control.Exception (bracket)
 import Effectful (Eff, IOE, (:>))
-import Effectful.Katip (KatipE, runKatipContextE)
+import Effectful.Katip (KatipE, logFM, runKatipContextE)
 import Katip
   ( ColorStrategy (ColorIfTerminal)
+  , LogEnv
   , Severity (..)
   , Verbosity (V2)
   , bracketFormat
+  , closeScribes
   , defaultScribeSettings
   , initLogEnv
-  , logTM
   , ls
   , mkHandleScribeWithFormatter
   , permitItem
   , registerScribe
   )
 
-log :: (KatipE :> es, IOE :> es) => Severity -> Text -> Eff es ()
-log level message =
-  $(logTM) level
-    $ ls message
+log :: (KatipE :> es) => Severity -> Text -> Eff es ()
+log level message = logFM level $ ls message
 
-logError :: (KatipE :> es, IOE :> es) => Text -> Eff es ()
+logError :: (KatipE :> es) => Text -> Eff es ()
 logError = log ErrorS
 
-logWarn :: (KatipE :> es, IOE :> es) => Text -> Eff es ()
+logWarn :: (KatipE :> es) => Text -> Eff es ()
 logWarn = log WarningS
 
-logInfo :: (KatipE :> es, IOE :> es) => Text -> Eff es ()
+logInfo :: (KatipE :> es) => Text -> Eff es ()
 logInfo = log InfoS
 
-logDebug :: (KatipE :> es, IOE :> es) => Text -> Eff es ()
+logDebug :: (KatipE :> es) => Text -> Eff es ()
 logDebug = log DebugS
 
-runLogger :: (IOE :> es) => Eff (KatipE : es) a -> Eff es a
-runLogger act = do
-  le <- liftIO $ do
-    handleScribe <- mkHandleScribeWithFormatter
-      bracketFormat
-      ColorIfTerminal
-      stdout
-      (permitItem DebugS)
-      V2
-    registerScribe "stdout" handleScribe defaultScribeSettings
-      =<< initLogEnv "{{name}}" "dev"
-  runKatipContextE le () "main" act
+-- | Create this once per process. Buffered logs are flushed when it ends.
+withLogEnv :: (LogEnv -> IO a) -> IO a
+withLogEnv = bracket create closeScribes
+  where
+    create = do
+      handleScribe <- mkHandleScribeWithFormatter
+        bracketFormat
+        ColorIfTerminal
+        stdout
+        (permitItem InfoS)
+        V2
+      registerScribe "stdout" handleScribe defaultScribeSettings
+        =<< initLogEnv "{{name}}" "dev"
+
+runLogger :: (IOE :> es) => LogEnv -> Eff (KatipE : es) a -> Eff es a
+runLogger logEnv = runKatipContextE logEnv () "main"
 
 {-# START_FILE test/Spec.hs #-}
 {-# OPTIONS_GHC -F -pgmF hspec-discover #-}
@@ -1701,7 +1841,10 @@ run ref = interpret $ \_ -> \case
   FindByEmail email -> liftIO $ do
     users <- readIORef ref
     pure $ find (\u -> u.email == email) (Map.elems users)
-  Save user -> liftIO $ Right () <$ modifyIORef ref (Map.insert user.id user)
+  Create user -> liftIO $ Right () <$ modifyIORef ref (Map.insert user.id user)
+  UpdateName uid newName -> liftIO $ do
+    modifyIORef ref $ Map.adjust (\user -> user { name = newName }) uid
+    Map.lookup uid <$> readIORef ref
 
 {-# START_FILE test/{{name-as-module}}/Unit/Identity/Command/InMemoryAuthTokenSvc.hs #-}
 module {{name-as-module}}.Unit.Identity.Command.InMemoryAuthTokenSvc
@@ -1999,7 +2142,6 @@ import Relude hiding (fromString)
 import Control.Exception (bracket)
 import Data.Aeson (FromJSON, ToJSON, object, (.=))
 import qualified Data.Aeson as Aeson
-import Data.Pool (destroyAllResources)
 import Data.String (fromString)
 import Data.UUID.V4 (nextRandom)
 import qualified Data.UUID as UUID
@@ -2016,11 +2158,13 @@ import Network.HTTP.Simple
   , setRequestPath
   , setRequestPort
   )
+import Katip (initLogEnv)
 import qualified Network.Wai.Handler.Warp as Warp
 import Test.Hspec (shouldBe)
 
+import {{name-as-module}}.Identity.Infra.Gateway.BcryptPasswordGateway (newPasswordLimiter)
 import {{name-as-module}}.Identity.Infra.Gateway.JwtAuthTokenGateway (JwtConfig (..))
-import {{name-as-module}}.Infra.Persistence.Database (DbConfig (..), DbState (..), initDbState, migrate)
+import {{name-as-module}}.Infra.Persistence.Database (DbConfig (..), DbState, closeDbState, initDbState, migrate)
 import {{name-as-module}}.ServerApp (AppState (..), mkApp)
 
 data TestEnv = TestEnv
@@ -2058,7 +2202,7 @@ testJwtConfig = JwtConfig
 withTestDb :: (DbConfig -> DbState -> IO a) -> IO a
 withTestDb action = bracket createDb dropDb $ \dbName -> do
   let config = testDbConfig dbName
-  bracket (initDbState config) (destroyAllResources . (.pool)) $ \dbSt -> do
+  bracket (initDbState config) closeDbState $ \dbSt -> do
     migrate dbSt
     action config dbSt
   where
@@ -2072,8 +2216,10 @@ withTestDb action = bracket createDb dropDb $ \dbName -> do
       void $ execute_ conn (fromString stmt)
 
 withTestServer :: (TestEnv -> IO a) -> IO a
-withTestServer action = withTestDb $ \_ dbSt ->
-  Warp.testWithApplication (pure $ mkApp $ AppState dbSt testJwtConfig) (action . TestEnv)
+withTestServer action = withTestDb $ \_ dbSt -> do
+  limiter <- newPasswordLimiter
+  logEnv <- initLogEnv "{{name}}" "test"
+  Warp.testWithApplication (pure $ mkApp $ AppState dbSt testJwtConfig limiter logEnv) (action . TestEnv)
 
 postJSON :: (ToJSON a) => Int -> ByteString -> a -> Maybe Text -> IO (Response LByteString)
 postJSON p path body mToken = httpLBS
@@ -2123,7 +2269,16 @@ import Relude
 import Control.Concurrent.Async (replicateConcurrently)
 import Data.Aeson (FromJSON, object, (.=))
 import qualified Data.Aeson as Aeson
-import Network.HTTP.Simple (getResponseBody, getResponseStatusCode)
+import qualified Data.Text as T
+import Network.HTTP.Simple
+  ( defaultRequest
+  , getResponseBody
+  , getResponseStatusCode
+  , httpLBS
+  , setRequestHeader
+  , setRequestPath
+  , setRequestPort
+  )
 import Test.Hspec
 
 import {{name-as-module}}.Integration.TestServer (TestEnv (..), getJSON, postJSON, putJSON, signupUser, withTestServer)
@@ -2202,6 +2357,32 @@ spec = describe "Integration: Auth Flow" $ do
       Nothing -> fail "Failed to decode MeResp"
     meData.name `shouldBe` "새이름"
 
+  it "이메일은 대소문자와 앞뒤 공백을 구분하지 않는다" $ withTestServer $ \env -> do
+    _ <- signupUser env "Case@Example.com" "password123"
+    dupResp <- postJSON env.port "/api/register"
+      (object ["email" .= (" case@example.COM " :: Text), "name" .= ("테스트" :: Text), "password" .= ("password123" :: Text)]) Nothing
+    getResponseStatusCode dupResp `shouldBe` 409
+    loginResp <- postJSON env.port "/api/login"
+      (object ["email" .= ("CASE@example.com" :: Text), "password" .= ("password123" :: Text)]) Nothing
+    getResponseStatusCode loginResp `shouldBe` 200
+
+  it "가입하지 않은 이메일로 로그인하면 401을 반환한다" $ withTestServer $ \env -> do
+    loginResp <- postJSON env.port "/api/login"
+      (object ["email" .= ("nobody@example.com" :: Text), "password" .= ("password123" :: Text)]) Nothing
+    getResponseStatusCode loginResp `shouldBe` 401
+
+  it "UTF-8이 아닌 인증 헤더에는 401을 반환한다" $ withTestServer $ \env -> do
+    resp <- httpLBS
+      $ setRequestHeader "Authorization" ["Bearer \xff\xfe"]
+      $ setRequestPath "/api/me"
+      $ setRequestPort env.port defaultRequest
+    getResponseStatusCode resp `shouldBe` 401
+
+  it "너무 큰 요청 본문에는 413을 반환한다" $ withTestServer $ \env -> do
+    resp <- postJSON env.port "/api/login"
+      (object ["email" .= T.replicate (2 * 1024 * 1024) "a", "password" .= ("x" :: Text)]) Nothing
+    getResponseStatusCode resp `shouldBe` 413
+
   it "토큰 없이 /me에 접근하면 401을 반환한다" $ withTestServer $ \env -> do
     meResp <- getJSON env.port "/api/me" Nothing
     getResponseStatusCode meResp `shouldBe` 401
@@ -2211,9 +2392,7 @@ module {{name-as-module}}.Integration.DatabaseSpec (spec) where
 
 import Relude hiding (Reader, runReader)
 
-import Control.Concurrent (forkOn, getNumCapabilities)
 import Control.Exception (ErrorCall (..), throwIO, try)
-import Data.Pool (destroyAllResources)
 import Data.Time (getCurrentTime)
 import Data.UUID.V4 (nextRandom)
 import qualified Data.UUID as UUID
@@ -2223,7 +2402,7 @@ import Effectful.Reader.Dynamic (Reader, runReader)
 import Test.Hspec
 
 import {{name-as-module}}.Identity.Command.Domain.User
-import {{name-as-module}}.Identity.Command.Domain.UserRepository (UserRepo, findById, save)
+import {{name-as-module}}.Identity.Command.Domain.UserRepository (UserRepo, create, findById, updateName)
 import qualified {{name-as-module}}.Identity.Infra.Interpreter.UserRepoInterpreter as UserRepoInterpreter
 import {{name-as-module}}.Infra.Persistence.Database
 import {{name-as-module}}.Integration.TestServer (withTestDb)
@@ -2245,7 +2424,7 @@ spec = describe "Integration: Database" $ do
   it "바깥 트랜잭션이 실패하면 중첩 트랜잭션도 롤백한다" $ withTestDb $ \_ dbSt -> do
     outer <- mkUser
     inner <- mkUser
-    result <- try $ run dbSt $ withTx $ save outer >> withTx (save inner) >> boom
+    result <- try $ run dbSt $ withTx $ create outer >> withTx (create inner) >> boom
     result `shouldBe` Left (ErrorCall "boom")
     run dbSt (findById outer.id) >>= (`shouldSatisfy` isNothing)
     run dbSt (findById inner.id) >>= (`shouldSatisfy` isNothing)
@@ -2254,8 +2433,8 @@ spec = describe "Integration: Database" $ do
     outer <- mkUser
     inner <- mkUser
     run dbSt $ withTx $ do
-      _ <- save outer
-      withTx (save inner >> boom) `E.catch` \(ErrorCall _) -> pure ()
+      _ <- create outer
+      withTx (create inner >> boom) `E.catch` \(ErrorCall _) -> pure ()
     run dbSt (findById outer.id) >>= (`shouldSatisfy` isJust)
     run dbSt (findById inner.id) >>= (`shouldSatisfy` isNothing)
 
@@ -2263,25 +2442,30 @@ spec = describe "Integration: Database" $ do
     original <- mkUser
     other <- mkUser
     let duplicate = other { email = original.email } :: User
-    result <- run dbSt $ withTx $ save original >> save duplicate
+    result <- run dbSt $ withTx $ create original >> create duplicate
     result `shouldBe` Left (EmailAlreadyExists original.email)
     run dbSt (findById original.id) >>= (`shouldSatisfy` isJust)
 
   it "연결을 얻지 못하면 제한 시간 뒤 DbUnavailable로 실패한다" $ withTestDb $ \config _ -> do
-    caps <- getNumCapabilities
-    small <- initDbState config { poolMaxSize = caps, acquireTimeoutSec = 0.3 }
-    done <- newEmptyMVar
-    -- 스레드를 한 capability에 고정해 같은 stripe(연결 1개)를 쓰게 한다
-    _ <- forkOn 0 $ do
-      result <- try $ run small $ withConnection $ \_ -> withConnection $ \_ -> pure ()
-      putMVar done $ either (\(DbUnavailable _) -> True) (const False) result
-    takeMVar done `shouldReturn` True
-    destroyAllResources small.pool
+    small <- initDbState config { poolMaxSize = 1, acquireTimeoutSec = 0.3 }
+    result <- try $ run small $ withConnection $ \_ -> withConnection $ \_ -> pure ()
+    either (\(DbUnavailable _) -> True) (const False) result `shouldBe` True
+    closeDbState small
 
   it "DB에 접속할 수 없으면 DbUnavailable로 실패한다" $ withTestDb $ \config _ -> do
     down <- initDbState config { port = 1 }
     result <- try $ run down $ withConnection $ \_ -> pure ()
     either (\(DbUnavailable _) -> True) (const False) result `shouldBe` True
+
+  it "이름 변경은 다른 컬럼을 건드리지 않고, 없는 회원을 되살리지 않는다" $ withTestDb $ \_ dbSt -> do
+    user <- mkUser
+    missing <- mkUser
+    _ <- run dbSt $ create user
+    updated <- run dbSt $ updateName user.id "NewName"
+    ((.name) <$> updated) `shouldBe` Just "NewName"
+    ((.hashedPassword) <$> updated) `shouldBe` Just user.hashedPassword
+    run dbSt (updateName missing.id "NewName") >>= (`shouldSatisfy` isNothing)
+    run dbSt (findById missing.id) >>= (`shouldSatisfy` isNothing)
 
 {-# START_FILE test/{{name-as-module}}/Integration/WebSocketSpec.hs #-}
 module {{name-as-module}}.Integration.WebSocketSpec (spec) where
