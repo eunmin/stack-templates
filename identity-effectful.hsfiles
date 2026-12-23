@@ -122,6 +122,8 @@ tests:
     - postgresql-simple
     - warp
     - resource-pool
+    - async
+    - websockets
 
 {-# START_FILE stack.yaml #-}
 snapshot: lts-24.51
@@ -147,11 +149,13 @@ export DB_PORT=5432
 export DB_USER=postgres
 export DB_PASSWORD=postgres
 export DB_DATABASE={{name}}
-export JWT_SECRET=your-secret-key
+# At least 32 bytes. Generate once and paste: openssl rand -base64 48
+export JWT_SECRET=
 
 # Optional
 # export DB_POOL_MAX_SIZE=10
 # export DB_POOL_IDLE_TIMEOUT=30
+# export DB_POOL_ACQUIRE_TIMEOUT=5
 # export JWT_EXPIRY_MINUTES=1440
 # export PORT=8080
 
@@ -164,6 +168,7 @@ DDD + Effectful Haskell backend with Identity bounded context.
 
 ```bash
 cp .envrc.example .envrc
+# Set JWT_SECRET in .envrc (openssl rand -base64 48)
 source .envrc
 
 stack build
@@ -179,9 +184,10 @@ stack exec {{name}}-exe
 | DB_USER | Yes | - | PostgreSQL user |
 | DB_PASSWORD | Yes | - | PostgreSQL password |
 | DB_DATABASE | Yes | - | PostgreSQL database |
-| JWT_SECRET | Yes | - | JWT signing key |
+| JWT_SECRET | Yes | - | JWT signing key (at least 32 bytes) |
 | DB_POOL_MAX_SIZE | No | 10 | Connection pool max size |
 | DB_POOL_IDLE_TIMEOUT | No | 30 | Idle connection timeout (sec) |
+| DB_POOL_ACQUIRE_TIMEOUT | No | 5 | Max wait for a DB connection before responding 503 (sec) |
 | JWT_EXPIRY_MINUTES | No | 1440 | JWT expiry time (min) |
 | PORT | No | 8080 | Server port |
 
@@ -240,6 +246,7 @@ module {{name-as-module}}.ServerApp (main, mkApp, AppState (..)) where
 
 import Relude hiding (Reader, runReader)
 
+import Control.Exception (catch)
 import Effectful (Eff, IOE, runEff)
 import Effectful.Error.Dynamic (Error, runErrorNoCallStack)
 import Effectful.Reader.Dynamic (Reader, runReader)
@@ -254,7 +261,7 @@ import Servant
   , type (:<|>) ((:<|>))
   )
 import Servant.Swagger.UI (swaggerSchemaUIServer)
-import System.Environment (getEnv)
+import System.IO (hPutStrLn)
 
 import {{name-as-module}}.Identity.Command.Domain.AuthTokenService (AuthTokenSvc)
 import {{name-as-module}}.Identity.Command.Domain.PasswordService (PasswordSvc)
@@ -263,8 +270,10 @@ import {{name-as-module}}.Identity.Infra.Gateway.JwtAuthTokenGateway (JwtConfig 
 import {{name-as-module}}.Identity.Infra.Interpreter.AuthTokenSvcInterpreter as AuthTokenSvcInterpreter
 import {{name-as-module}}.Identity.Infra.Interpreter.PasswordSvcInterpreter as PasswordSvcInterpreter
 import {{name-as-module}}.Identity.Infra.Interpreter.UserRepoInterpreter as UserRepoInterpreter
-import {{name-as-module}}.Infra.Persistence.Database (DbConfig (..), DbState, initDbState, migrate)
+import {{name-as-module}}.Infra.Persistence.Database (DbConfig (..), DbState, DbUnavailable (..), initDbState, migrate)
+import {{name-as-module}}.Infra.Env (jwtSecretKey, optionalEnv, positive, requiredEnv, text)
 import {{name-as-module}}.Infra.Web.Auth (AuthContext, mkAuthContext)
+import {{name-as-module}}.Infra.Web.ErrorResponse (serviceUnavailable)
 import {{name-as-module}}.Infra.Web.Root (rootServerT, wsServerT)
 import {{name-as-module}}.Infra.Web.Router (API, WsAPI)
 import {{name-as-module}}.Infra.Web.Swagger (FullAPI, swaggerDoc)
@@ -296,20 +305,25 @@ runner appState =
     . PasswordSvcInterpreter.run
 
 handlerRunner :: AppState -> App a -> Handler a
-handlerRunner appState = Handler . ExceptT . runner appState
+handlerRunner appState app = Handler $ ExceptT $ runner appState app `catch` dbUnavailable
+  where
+    dbUnavailable (DbUnavailable reason) = do
+      hPutStrLn stderr $ "Database unavailable: " <> toString reason
+      pure $ Left $ serviceUnavailable "Error" "Service temporarily unavailable" "ServiceUnavailable"
 
 configFromEnv :: IO (DbConfig, JwtConfig, Int)
 configFromEnv = do
-  dbHost <- getEnv "DB_HOST" <&> toText
-  dbPort <- getEnv "DB_PORT" <&> (fromMaybe 5432 . readMaybe)
-  dbUser <- getEnv "DB_USER" <&> toText
-  dbPassword <- getEnv "DB_PASSWORD" <&> toText
-  dbDatabase <- getEnv "DB_DATABASE" <&> toText
-  dbPoolSize <- lookupEnv "DB_POOL_MAX_SIZE" <&> (fromMaybe 10 . (>>= readMaybe))
-  dbIdleTimeout <- lookupEnv "DB_POOL_IDLE_TIMEOUT" <&> (fromMaybe 30.0 . (>>= readMaybe))
-  jwtSecret <- getEnv "JWT_SECRET" <&> toText
-  jwtExpiry <- lookupEnv "JWT_EXPIRY_MINUTES" <&> (fromMaybe 1440 . (>>= readMaybe))
-  port <- lookupEnv "PORT" <&> (fromMaybe 8080 . (>>= readMaybe))
+  dbHost <- requiredEnv "DB_HOST" text
+  dbPort <- requiredEnv "DB_PORT" positive
+  dbUser <- requiredEnv "DB_USER" text
+  dbPassword <- requiredEnv "DB_PASSWORD" text
+  dbDatabase <- requiredEnv "DB_DATABASE" text
+  dbPoolSize <- optionalEnv "DB_POOL_MAX_SIZE" 10 positive
+  dbIdleTimeout <- optionalEnv "DB_POOL_IDLE_TIMEOUT" 30 positive
+  dbAcquireTimeout <- optionalEnv "DB_POOL_ACQUIRE_TIMEOUT" 5 positive
+  jwtSecret <- requiredEnv "JWT_SECRET" jwtSecretKey
+  jwtExpiry <- optionalEnv "JWT_EXPIRY_MINUTES" 1440 (positive @Int)
+  port <- optionalEnv "PORT" 8080 positive
   let dbConfig = DbConfig
         { host = dbHost
         , port = dbPort
@@ -318,10 +332,11 @@ configFromEnv = do
         , database = dbDatabase
         , poolMaxSize = dbPoolSize
         , idleTimeoutSec = dbIdleTimeout
+        , acquireTimeoutSec = dbAcquireTimeout
         }
       jwtCfg = JwtConfig
         { secretKey = jwtSecret
-        , expiryMinutes = jwtExpiry
+        , expiryMinutes = fromIntegral jwtExpiry
         }
   pure (dbConfig, jwtCfg, port)
 
@@ -363,13 +378,15 @@ import qualified Effectful as Eff
 import Effectful (Eff)
 import qualified Network.WebSockets as WS
 import Servant (type (:>))
-import Servant.API.WebSocket (WebSocket)
+import Servant.API.WebSocket (WebSocketPending)
 
-type Route = "echo" :> WebSocket
+import {{name-as-module}}.Infra.Web.WebSocket (withLimitedConnection)
 
-handler :: (Eff.IOE Eff.:> es) => WS.Connection -> Eff es ()
-handler conn =
-  Eff.liftIO $
+type Route = "echo" :> WebSocketPending
+
+handler :: (Eff.IOE Eff.:> es) => WS.PendingConnection -> Eff es ()
+handler pending =
+  Eff.liftIO $ withLimitedConnection pending $ \conn ->
     WS.withPingThread conn 30 (pure ()) $
       forever $ do
         msg <- WS.receiveData conn :: IO Text
@@ -461,12 +478,12 @@ import Relude
 import Effectful (Effect)
 import Effectful.TH (makeEffect)
 
-import {{name-as-module}}.Identity.Command.Domain.User (Email, User, UserId)
+import {{name-as-module}}.Identity.Command.Domain.User (Email, User, UserError, UserId)
 
 data UserRepo :: Effect where
   FindById :: UserId -> UserRepo m (Maybe User)
   FindByEmail :: Email -> UserRepo m (Maybe User)
-  Save :: User -> UserRepo m ()
+  Save :: User -> UserRepo m (Either UserError ())
 
 makeEffect ''UserRepo
 
@@ -564,8 +581,10 @@ execute email name rawPassword = runErrorNoCallStack $ do
   uid <- liftIO $ UserId <$> nextRandom
   now <- liftIO getCurrentTime
   let user = createUser uid email hashedPw (T.strip name) now
-  save user
-  generateToken uid >>= either (throwError . IdentityAuthTokenError) pure
+  -- Generate the token first so that a failure does not leave a saved user behind.
+  token <- generateToken uid >>= either (throwError . IdentityAuthTokenError) pure
+  save user >>= either (throwError . IdentityUserError) pure
+  pure token
 
 {-# START_FILE src/{{name-as-module}}/Identity/Command/UseCase/Login.hs #-}
 module {{name-as-module}}.Identity.Command.UseCase.Login
@@ -617,7 +636,7 @@ execute userId newName = runErrorNoCallStack $ do
     throwError $ InvalidPassword "Name is required"
 
   let updatedUser = user { name = T.strip newName }
-  save updatedUser
+  save updatedUser >>= either throwError pure
   pure updatedUser
 
 {-# START_FILE src/{{name-as-module}}/Identity/Query/GetMe.hs #-}
@@ -793,14 +812,16 @@ module {{name-as-module}}.Identity.Infra.Persistence.PgUserRepo
 
 import Relude hiding (Reader)
 
-import Database.PostgreSQL.Simple (query, execute)
+import Database.PostgreSQL.Simple (SqlError, query, execute)
+import Database.PostgreSQL.Simple.Errors (ConstraintViolation (UniqueViolation), constraintViolation)
 import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Effectful (Eff, IOE, (:>))
+import Effectful.Exception (catch, throwIO)
 import Effectful.Reader.Dynamic (Reader)
 import Safe (headMay)
 
-import {{name-as-module}}.Identity.Command.Domain.User (Email, User, UserId)
-import {{name-as-module}}.Infra.Persistence.Database (DbState, withConnection)
+import {{name-as-module}}.Identity.Command.Domain.User (Email, User (..), UserError (..), UserId)
+import {{name-as-module}}.Infra.Persistence.Database (DbState, withConnection, withSavepointInTx)
 
 findById :: (Reader DbState :> es, IOE :> es) => UserId -> Eff es (Maybe User)
 findById uid =
@@ -826,19 +847,23 @@ findByEmail email =
       [email]
     pure $ headMay rows
 
-save :: (Reader DbState :> es, IOE :> es) => User -> Eff es ()
-save user =
-  withConnection $ \conn -> do
-    void $ liftIO $ execute conn
-      [sql|
-        INSERT INTO users (id, email, hashed_password, name, created_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (id) DO UPDATE SET
-          email = EXCLUDED.email,
-          hashed_password = EXCLUDED.hashed_password,
-          name = EXCLUDED.name
-      |]
-      user
+save :: (Reader DbState :> es, IOE :> es) => User -> Eff es (Either UserError ())
+save user = withSavepointInTx (Right () <$ upsert) `catch` \(e :: SqlError) ->
+  case constraintViolation e of
+    Just (UniqueViolation "users_email_key") -> pure $ Left $ EmailAlreadyExists user.email
+    _ -> throwIO e
+  where
+    upsert = withConnection $ \conn ->
+      liftIO $ execute conn
+        [sql|
+          INSERT INTO users (id, email, hashed_password, name, created_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT (id) DO UPDATE SET
+            email = EXCLUDED.email,
+            hashed_password = EXCLUDED.hashed_password,
+            name = EXCLUDED.name
+        |]
+        user
 
 {-# START_FILE src/{{name-as-module}}/Identity/Infra/Web/Handler/Register.hs #-}
 module {{name-as-module}}.Identity.Infra.Web.Handler.Register
@@ -1099,19 +1124,69 @@ handler token req = do
         , createdAt = user.createdAt
         }
 
+{-# START_FILE src/{{name-as-module}}/Infra/Env.hs #-}
+module {{name-as-module}}.Infra.Env
+  ( Parser
+  , requiredEnv
+  , optionalEnv
+  , text
+  , positive
+  , jwtSecretKey
+  ) where
+
+import Relude
+
+import qualified Data.ByteString as BS
+
+type Parser a = String -> Either Text a
+
+-- | Exits with a clear message when the variable is missing or invalid.
+requiredEnv :: String -> Parser a -> IO a
+requiredEnv name parser =
+  lookupEnv name >>= maybe (die $ name <> " is required") (parseOrDie name parser)
+
+-- | Uses the default only when the variable is not set. An invalid value is an error.
+optionalEnv :: String -> a -> Parser a -> IO a
+optionalEnv name def parser =
+  lookupEnv name >>= maybe (pure def) (parseOrDie name parser)
+
+parseOrDie :: String -> Parser a -> String -> IO a
+parseOrDie name parser =
+  either (\err -> die $ name <> " " <> toString err) pure . parser
+
+text :: Parser Text
+text = Right . toText
+
+positive :: (Read a, Ord a, Num a) => Parser a
+positive raw = case readMaybe raw of
+  Just n | n > 0 -> Right n
+  _ -> Left "must be a positive number"
+
+-- | HS256 needs a key of at least 256 bits. Shorter keys cannot sign any token.
+jwtSecretKey :: Parser Text
+jwtSecretKey raw
+  | BS.length (encodeUtf8 secret) < 32 =
+      Left "must be at least 32 bytes (generate one with: openssl rand -base64 48)"
+  | otherwise = Right secret
+  where
+    secret = toText raw
+
 {-# START_FILE src/{{name-as-module}}/Infra/Persistence/Database.hs #-}
 module {{name-as-module}}.Infra.Persistence.Database
   ( DbConfig (..)
   , DbState (..)
+  , DbUnavailable (..)
   , initDbState
   , withConnection
   , withTx
+  , withSavepointInTx
   , migrate
   ) where
 
 import Relude hiding (Reader, ask, local)
 
-import Data.Pool (Pool, defaultPoolConfig, newPool, destroyResource, putResource, takeResource)
+import Control.Exception (Handler (..), IOException, catches, throwIO)
+import Data.Pool (LocalPool, Pool, defaultPoolConfig, newPool, destroyResource, putResource, takeResource)
 import Database.PostgreSQL.Simple.Migration
   ( MigrationCommand (..)
   , MigrationResult (..)
@@ -1121,6 +1196,7 @@ import Database.PostgreSQL.Simple.Migration
 import Database.PostgreSQL.Simple
   ( Connection
   , ConnectInfo (..)
+  , SqlError
   , close
   , commit
   , connect
@@ -1131,10 +1207,14 @@ import Database.PostgreSQL.Simple.Transaction
   , ReadWriteMode (..)
   , TransactionMode (..)
   , beginMode
+  , newSavepoint
+  , releaseSavepoint
+  , rollbackToAndReleaseSavepoint
   )
 import Effectful (Eff, IOE, (:>))
-import Effectful.Exception (onException)
+import Effectful.Exception (mask, onException)
 import Effectful.Reader.Dynamic (Reader, ask, local)
+import System.Timeout (timeout)
 
 data DbConfig = DbConfig
   { host :: Text
@@ -1144,18 +1224,25 @@ data DbConfig = DbConfig
   , database :: Text
   , poolMaxSize :: Int
   , idleTimeoutSec :: Double
+  , acquireTimeoutSec :: Double
   }
+
+-- | No connection could be obtained: connecting failed, or the wait timed out.
+newtype DbUnavailable = DbUnavailable Text
+  deriving stock (Show)
+  deriving anyclass (Exception)
 
 data DbState = DbState
   { pool :: Pool Connection
   , txConn :: Maybe Connection
   , txMode :: TransactionMode
+  , acquireTimeoutMicros :: Int
   }
 
 initDbState :: DbConfig -> IO DbState
 initDbState config = do
   p <- newPool $ defaultPoolConfig openConn close config.idleTimeoutSec config.poolMaxSize
-  pure $ DbState p Nothing defaultTxMode
+  pure $ DbState p Nothing defaultTxMode (round $ config.acquireTimeoutSec * 1000000)
   where
     openConn = connect $ ConnectInfo
       { connectHost = toString config.host
@@ -1168,7 +1255,7 @@ initDbState config = do
 
 migrate :: DbState -> IO ()
 migrate st = do
-  (conn, localPool) <- takeResource st.pool
+  (conn, localPool) <- acquire st
   result <- runMigrations conn defaultOptions
     [MigrationInitialization, MigrationDirectory "sql/migrations"]
   putResource localPool conn
@@ -1176,11 +1263,21 @@ migrate st = do
     MigrationError err -> error $ "Migration failed: " <> show err
     _ -> putStrLn "Migration completed successfully"
 
-withResource :: (IOE :> es) => Pool a -> (a -> Eff es r) -> Eff es r
-withResource p act = do
-  (res, localPool) <- liftIO $ takeResource p
-  r <- act res `onException` liftIO (destroyResource p localPool res)
-  liftIO $ putResource localPool res
+-- | The timeout also covers waiters that resource-pool leaves blocked when
+-- another thread fails to open a connection.
+acquire :: DbState -> IO (Connection, LocalPool Connection)
+acquire st = do
+  result <- timeout st.acquireTimeoutMicros (takeResource st.pool) `catches`
+    [ Handler $ \(e :: IOException) -> throwIO $ DbUnavailable $ show e
+    , Handler $ \(e :: SqlError) -> throwIO $ DbUnavailable $ show e
+    ]
+  maybe (throwIO $ DbUnavailable "Timed out waiting for a connection") pure result
+
+withPooled :: (IOE :> es) => DbState -> (Connection -> Eff es r) -> Eff es r
+withPooled st act = mask $ \unmask -> do
+  (conn, localPool) <- liftIO $ acquire st
+  r <- unmask (act conn) `onException` liftIO (destroyResource st.pool localPool conn)
+  liftIO $ putResource localPool conn
   pure r
 
 withConnection ::
@@ -1191,20 +1288,41 @@ withConnection action = do
   st <- ask @DbState
   case st.txConn of
     Just conn -> action conn
-    Nothing -> withResource st.pool action
+    Nothing -> withPooled st action
 
+-- | Runs the action in a transaction. When already in a transaction, joins it
+-- with a savepoint: an outer failure also undoes the inner work.
 withTx ::
   (IOE :> es, Reader DbState :> es) =>
   Eff es a ->
   Eff es a
 withTx action = do
   st <- ask @DbState
-  withResource st.pool $ \conn -> do
-    liftIO $ beginMode st.txMode conn
-    r <- local (const (DbState st.pool (Just conn) st.txMode)) action
-      `onException` liftIO (rollback conn)
-    liftIO $ commit conn
-    pure r
+  case st.txConn of
+    Just conn -> withSavepoint conn action
+    Nothing -> withPooled st $ \conn -> do
+      liftIO $ beginMode st.txMode conn
+      r <- local (\s -> s { txConn = Just conn }) action
+        `onException` liftIO (rollback conn)
+      liftIO $ commit conn
+      pure r
+
+-- | Inside a transaction, guards the action with a savepoint so that the
+-- transaction stays usable after a handled SQL error. Otherwise just runs it.
+withSavepointInTx ::
+  (IOE :> es, Reader DbState :> es) =>
+  Eff es a ->
+  Eff es a
+withSavepointInTx action = do
+  st <- ask @DbState
+  maybe action (`withSavepoint` action) st.txConn
+
+withSavepoint :: (IOE :> es) => Connection -> Eff es a -> Eff es a
+withSavepoint conn action = do
+  savepoint <- liftIO $ newSavepoint conn
+  r <- action `onException` liftIO (rollbackToAndReleaseSavepoint conn savepoint)
+  liftIO $ releaseSavepoint conn savepoint
+  pure r
 
 {-# START_FILE src/{{name-as-module}}/Infra/Web/Auth.hs #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
@@ -1295,6 +1413,7 @@ module {{name-as-module}}.Infra.Web.ErrorResponse
   , notFound
   , conflict
   , internalServerError
+  , serviceUnavailable
   ) where
 
 import Relude
@@ -1310,6 +1429,7 @@ import Servant.Server
   , err404
   , err409
   , err500
+  , err503
   )
 
 data ErrorResponse = ErrorResponse
@@ -1344,6 +1464,9 @@ conflict t m c = jsonError err409 (ErrorResponse t m c)
 
 internalServerError :: Text -> Text -> Text -> ServerError
 internalServerError t m c = jsonError err500 (ErrorResponse t m c)
+
+serviceUnavailable :: Text -> Text -> Text -> ServerError
+serviceUnavailable t m c = jsonError err503 (ErrorResponse t m c)
 
 {-# START_FILE src/{{name-as-module}}/Infra/Web/Root.hs #-}
 module {{name-as-module}}.Infra.Web.Root
@@ -1464,6 +1587,38 @@ swaggerDoc =
     & info . version .~ "0.1.0.0"
     & info . description ?~ "Identity API"
 
+{-# START_FILE src/{{name-as-module}}/Infra/Web/WebSocket.hs #-}
+module {{name-as-module}}.Infra.Web.WebSocket
+  ( withLimitedConnection
+  , maxMessageBytes
+  ) where
+
+import Relude
+
+import Control.Exception (handle)
+import qualified Network.WebSockets as WS
+import qualified Network.WebSockets.Connection as WS (PendingConnection (..))
+
+maxMessageBytes :: Int64
+maxMessageBytes = 64 * 1024
+
+-- | Accepts a connection and runs the action until either side closes it.
+-- A message larger than 'maxMessageBytes' closes the connection.
+--
+-- servant-websockets always uses the default options, which have no size limit,
+-- so use 'WebSocketPending' with this function instead of 'WebSocket'.
+withLimitedConnection :: WS.PendingConnection -> (WS.Connection -> IO ()) -> IO ()
+withLimitedConnection pending action =
+  handle (\(_ :: WS.ConnectionException) -> pure ()) $
+    WS.acceptRequest limited >>= action
+  where
+    limited = pending
+      { WS.pendingOptions = (WS.pendingOptions pending)
+          { WS.connectionFramePayloadSizeLimit = WS.SizeLimit maxMessageBytes
+          , WS.connectionMessageDataSizeLimit = WS.SizeLimit maxMessageBytes
+          }
+      }
+
 {-# START_FILE src/{{name-as-module}}/Util/Log.hs #-}
 module {{name-as-module}}.Util.Log
   ( log
@@ -1546,7 +1701,7 @@ run ref = interpret $ \_ -> \case
   FindByEmail email -> liftIO $ do
     users <- readIORef ref
     pure $ find (\u -> u.email == email) (Map.elems users)
-  Save user -> liftIO $ modifyIORef ref (Map.insert user.id user)
+  Save user -> liftIO $ Right () <$ modifyIORef ref (Map.insert user.id user)
 
 {-# START_FILE test/{{name-as-module}}/Unit/Identity/Command/InMemoryAuthTokenSvc.hs #-}
 module {{name-as-module}}.Unit.Identity.Command.InMemoryAuthTokenSvc
@@ -1667,13 +1822,16 @@ spec = describe "Register" $ do
 
   it "returns IdentityAuthTokenError when token generation fails" $ do
     let tokenError = AuthTokenGenerationFailed "boom"
-    result <- runEff $ do
+    (result, users) <- runEff $ do
       userRef <- liftIO $ newIORef mempty
-      UserRepo.run userRef
+      r <- UserRepo.run userRef
         . AuthTokenSvc.runWithResult (const $ Left tokenError)
         . PasswordSvc.run
         $ Register.execute (Email "token-fail@example.com") "TestUser" "password123"
+      us <- liftIO $ readIORef userRef
+      pure (r, us)
     result `shouldBe` Left (IdentityAuthTokenError tokenError)
+    length users `shouldBe` 0
 
 {-# START_FILE test/{{name-as-module}}/Unit/Identity/Command/UseCase/LoginSpec.hs #-}
 module {{name-as-module}}.Unit.Identity.Command.UseCase.LoginSpec (spec) where
@@ -1828,6 +1986,7 @@ spec = describe "UpdateProfile" $ do
 {-# START_FILE test/{{name-as-module}}/Integration/TestServer.hs #-}
 module {{name-as-module}}.Integration.TestServer
   ( TestEnv (..)
+  , withTestDb
   , withTestServer
   , postJSON
   , putJSON
@@ -1837,6 +1996,7 @@ module {{name-as-module}}.Integration.TestServer
 
 import Relude hiding (fromString)
 
+import Control.Exception (bracket)
 import Data.Aeson (FromJSON, ToJSON, object, (.=))
 import qualified Data.Aeson as Aeson
 import Data.Pool (destroyAllResources)
@@ -1885,6 +2045,7 @@ testDbConfig dbName = DbConfig
   , database = toText dbName
   , poolMaxSize = 20
   , idleTimeoutSec = 30
+  , acquireTimeoutSec = 5
   }
 
 testJwtConfig :: JwtConfig
@@ -1893,31 +2054,26 @@ testJwtConfig = JwtConfig
   , expiryMinutes = 1440
   }
 
+-- | 테스트 DB를 만들고 마이그레이션한 뒤, 실패하더라도 항상 삭제한다
+withTestDb :: (DbConfig -> DbState -> IO a) -> IO a
+withTestDb action = bracket createDb dropDb $ \dbName -> do
+  let config = testDbConfig dbName
+  bracket (initDbState config) (destroyAllResources . (.pool)) $ \dbSt -> do
+    migrate dbSt
+    action config dbSt
+  where
+    createDb = do
+      uuid <- nextRandom
+      let dbName = "{{name}}_test_" <> take 8 (UUID.toString uuid)
+      admin $ "CREATE DATABASE \"" <> dbName <> "\""
+      pure dbName
+    dropDb dbName = admin $ "DROP DATABASE \"" <> dbName <> "\""
+    admin stmt = bracket (connect (testConnectInfo "postgres")) close $ \conn ->
+      void $ execute_ conn (fromString stmt)
+
 withTestServer :: (TestEnv -> IO a) -> IO a
-withTestServer action = do
-  -- 1. 테스트 DB 생성
-  uuid <- nextRandom
-  let dbName = "{{name}}_test_" <> take 8 (UUID.toString uuid)
-  adminConn <- connect (testConnectInfo "postgres")
-  _ <- execute_ adminConn (fromString $ "CREATE DATABASE \"" <> dbName <> "\"")
-  close adminConn
-
-  -- 2. 서버 시작 (migrate 자동)
-  dbSt <- initDbState (testDbConfig dbName)
-  migrate dbSt
-  let appState = AppState dbSt testJwtConfig
-
-  -- 3. 테스트 수행
-  result <- Warp.testWithApplication (pure $ mkApp appState) $ \p ->
-    action (TestEnv p)
-
-  -- 4. 서버 종료 → DB 삭제
-  destroyAllResources dbSt.pool
-  cleanupConn <- connect (testConnectInfo "postgres")
-  _ <- execute_ cleanupConn (fromString $ "DROP DATABASE \"" <> dbName <> "\"")
-  close cleanupConn
-
-  pure result
+withTestServer action = withTestDb $ \_ dbSt ->
+  Warp.testWithApplication (pure $ mkApp $ AppState dbSt testJwtConfig) (action . TestEnv)
 
 postJSON :: (ToJSON a) => Int -> ByteString -> a -> Maybe Text -> IO (Response LByteString)
 postJSON p path body mToken = httpLBS
@@ -1964,6 +2120,7 @@ module {{name-as-module}}.Integration.AuthFlowSpec (spec) where
 
 import Relude
 
+import Control.Concurrent.Async (replicateConcurrently)
 import Data.Aeson (FromJSON, object, (.=))
 import qualified Data.Aeson as Aeson
 import Network.HTTP.Simple (getResponseBody, getResponseStatusCode)
@@ -2019,6 +2176,12 @@ spec = describe "Integration: Auth Flow" $ do
       (object ["email" .= ("dup@example.com" :: Text), "name" .= ("테스트" :: Text), "password" .= ("password456" :: Text)]) Nothing
     getResponseStatusCode dupResp `shouldBe` 409
 
+  it "같은 이메일로 동시에 가입하면 한 건만 성공하고 나머지는 409를 반환한다" $ withTestServer $ \env -> do
+    statuses <- replicateConcurrently 4 $
+      getResponseStatusCode <$> postJSON env.port "/api/register"
+        (object ["email" .= ("race@example.com" :: Text), "name" .= ("테스트" :: Text), "password" .= ("password123" :: Text)]) Nothing
+    sort statuses `shouldBe` [200, 409, 409, 409]
+
   it "프로필 이름을 변경한다" $ withTestServer $ \env -> do
     token <- signupUser env "profile@example.com" "password123"
 
@@ -2042,3 +2205,129 @@ spec = describe "Integration: Auth Flow" $ do
   it "토큰 없이 /me에 접근하면 401을 반환한다" $ withTestServer $ \env -> do
     meResp <- getJSON env.port "/api/me" Nothing
     getResponseStatusCode meResp `shouldBe` 401
+
+{-# START_FILE test/{{name-as-module}}/Integration/DatabaseSpec.hs #-}
+module {{name-as-module}}.Integration.DatabaseSpec (spec) where
+
+import Relude hiding (Reader, runReader)
+
+import Control.Concurrent (forkOn, getNumCapabilities)
+import Control.Exception (ErrorCall (..), throwIO, try)
+import Data.Pool (destroyAllResources)
+import Data.Time (getCurrentTime)
+import Data.UUID.V4 (nextRandom)
+import qualified Data.UUID as UUID
+import Effectful (Eff, IOE, runEff)
+import qualified Effectful.Exception as E
+import Effectful.Reader.Dynamic (Reader, runReader)
+import Test.Hspec
+
+import {{name-as-module}}.Identity.Command.Domain.User
+import {{name-as-module}}.Identity.Command.Domain.UserRepository (UserRepo, findById, save)
+import qualified {{name-as-module}}.Identity.Infra.Interpreter.UserRepoInterpreter as UserRepoInterpreter
+import {{name-as-module}}.Infra.Persistence.Database
+import {{name-as-module}}.Integration.TestServer (withTestDb)
+
+run :: DbState -> Eff '[UserRepo, Reader DbState, IOE] a -> IO a
+run dbSt = runEff . runReader dbSt . UserRepoInterpreter.run
+
+mkUser :: IO User
+mkUser = do
+  uuid <- nextRandom
+  createUser (UserId uuid) (Email $ UUID.toText uuid <> "@example.com") (HashedPassword "x") "User"
+    <$> getCurrentTime
+
+boom :: Eff '[UserRepo, Reader DbState, IOE] ()
+boom = liftIO $ throwIO $ ErrorCall "boom"
+
+spec :: Spec
+spec = describe "Integration: Database" $ do
+  it "바깥 트랜잭션이 실패하면 중첩 트랜잭션도 롤백한다" $ withTestDb $ \_ dbSt -> do
+    outer <- mkUser
+    inner <- mkUser
+    result <- try $ run dbSt $ withTx $ save outer >> withTx (save inner) >> boom
+    result `shouldBe` Left (ErrorCall "boom")
+    run dbSt (findById outer.id) >>= (`shouldSatisfy` isNothing)
+    run dbSt (findById inner.id) >>= (`shouldSatisfy` isNothing)
+
+  it "중첩 트랜잭션의 실패를 처리하면 바깥 작업은 커밋된다" $ withTestDb $ \_ dbSt -> do
+    outer <- mkUser
+    inner <- mkUser
+    run dbSt $ withTx $ do
+      _ <- save outer
+      withTx (save inner >> boom) `E.catch` \(ErrorCall _) -> pure ()
+    run dbSt (findById outer.id) >>= (`shouldSatisfy` isJust)
+    run dbSt (findById inner.id) >>= (`shouldSatisfy` isNothing)
+
+  it "트랜잭션 안에서 이메일이 중복되어도 트랜잭션을 계속 쓸 수 있다" $ withTestDb $ \_ dbSt -> do
+    original <- mkUser
+    other <- mkUser
+    let duplicate = other { email = original.email } :: User
+    result <- run dbSt $ withTx $ save original >> save duplicate
+    result `shouldBe` Left (EmailAlreadyExists original.email)
+    run dbSt (findById original.id) >>= (`shouldSatisfy` isJust)
+
+  it "연결을 얻지 못하면 제한 시간 뒤 DbUnavailable로 실패한다" $ withTestDb $ \config _ -> do
+    caps <- getNumCapabilities
+    small <- initDbState config { poolMaxSize = caps, acquireTimeoutSec = 0.3 }
+    done <- newEmptyMVar
+    -- 스레드를 한 capability에 고정해 같은 stripe(연결 1개)를 쓰게 한다
+    _ <- forkOn 0 $ do
+      result <- try $ run small $ withConnection $ \_ -> withConnection $ \_ -> pure ()
+      putMVar done $ either (\(DbUnavailable _) -> True) (const False) result
+    takeMVar done `shouldReturn` True
+    destroyAllResources small.pool
+
+  it "DB에 접속할 수 없으면 DbUnavailable로 실패한다" $ withTestDb $ \config _ -> do
+    down <- initDbState config { port = 1 }
+    result <- try $ run down $ withConnection $ \_ -> pure ()
+    either (\(DbUnavailable _) -> True) (const False) result `shouldBe` True
+
+{-# START_FILE test/{{name-as-module}}/Integration/WebSocketSpec.hs #-}
+module {{name-as-module}}.Integration.WebSocketSpec (spec) where
+
+import Relude
+
+import qualified Data.Text as T
+import qualified Network.WebSockets as WS
+import Test.Hspec
+
+import {{name-as-module}}.Infra.Web.WebSocket (maxMessageBytes)
+import {{name-as-module}}.Integration.TestServer (TestEnv (..), withTestServer)
+
+echo :: TestEnv -> Text -> IO Text
+echo env message = WS.runClient "127.0.0.1" env.port "/ws/echo" $ \conn -> do
+  WS.sendTextData conn message
+  WS.receiveData conn
+
+spec :: Spec
+spec = describe "Integration: WebSocket" $ do
+  it "크기 제한 이내의 메시지는 그대로 돌려준다" $ withTestServer $ \env -> do
+    let message = T.replicate (fromIntegral maxMessageBytes) "a"
+    echo env message `shouldReturn` message
+
+  it "크기 제한을 넘는 메시지를 받으면 연결을 끊는다" $ withTestServer $ \env ->
+    echo env (T.replicate (fromIntegral maxMessageBytes + 1) "a") `shouldThrow` (\(_ :: WS.ConnectionException) -> True)
+
+{-# START_FILE test/{{name-as-module}}/Unit/Infra/EnvSpec.hs #-}
+module {{name-as-module}}.Unit.Infra.EnvSpec (spec) where
+
+import Relude
+
+import Test.Hspec
+
+import {{name-as-module}}.Infra.Env (jwtSecretKey, positive)
+
+spec :: Spec
+spec = describe "Env" $ do
+  it "reads positive numbers" $ do
+    positive @Int "60" `shouldBe` Right 60
+    positive @Double "30" `shouldBe` Right 30
+
+  it "rejects invalid and non-positive numbers" $ do
+    positive @Int "60m" `shouldSatisfy` isLeft
+    positive @Int "0" `shouldSatisfy` isLeft
+
+  it "rejects JWT secrets that are too short to sign a token" $ do
+    jwtSecretKey "your-secret-key" `shouldSatisfy` isLeft
+    jwtSecretKey (replicate 32 'a') `shouldSatisfy` isRight

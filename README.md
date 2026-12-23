@@ -25,7 +25,7 @@ export DB_PORT=5432
 export DB_USER=postgres
 export DB_PASSWORD=postgres
 export DB_DATABASE=my-project
-export JWT_SECRET=your-secret-key
+export JWT_SECRET="$(openssl rand -base64 48)"  # at least 32 bytes; keep it fixed to preserve sessions
 
 stack build
 stack exec my-project-exe
